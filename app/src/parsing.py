@@ -370,9 +370,78 @@ async def parseTI(url, httptimeout):
         return {'status': STATUS_PARSINGERROR, 'variants': None}
 
 
+def bcSizeLabels(html: str) -> dict[str, str]:
+    match = re.search(r'id="__NUXT_DATA__">(.*?)</script>', html, re.S)
+    if not match:
+        return {}
+
+    try:
+        payload = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+
+    if not isinstance(payload, list):
+        return {}
+
+    def resolve(index, depth=0):
+        if not isinstance(index, int):
+            return index
+        if index < 0 or index >= len(payload) or depth > 20:
+            return None
+        value = payload[index]
+        if isinstance(value, dict):
+            return {key: resolve(ref, depth + 1) for key, ref in value.items()}
+        if isinstance(value, list):
+            return [resolve(ref, depth + 1) for ref in value]
+        return value
+
+    def attrLabel(attr):
+        if not isinstance(attr, dict):
+            return None
+        values = attr.get('values')
+        if isinstance(values, list):
+            values = values[0] if values else None
+        return values.get('label') if isinstance(values, dict) else None
+
+    def sizeLabel(attributes):
+        best = None
+        for attr in attributes.values():
+            if not isinstance(attr, dict):
+                continue
+            label = (attr.get('label') or '').strip().lower()
+            if 'size' not in label:
+                continue
+            value = attrLabel(attr)
+            if not value:
+                continue
+            rank = 0 if label == 'size' else 1 if label in ('shoe size', 'frame size') else 2
+            if best is None or rank < best[0]:
+                best = (rank, value)
+        return best[1] if best else None
+
+    labels = {}
+    for value in payload:
+        if not isinstance(value, dict):
+            continue
+        if 'referenceKey' not in value or 'attributes' not in value:
+            continue
+
+        reference = resolve(value['referenceKey'])
+        attributes = resolve(value['attributes'])
+        if not isinstance(reference, str) or not reference.isdigit() or not isinstance(attributes, dict):
+            continue
+
+        size = sizeLabel(attributes)
+        if size:
+            labels[reference] = size
+
+    return labels
+
+
 async def parseBC(url, httptimeout):
     headers = {}
     timeout = ClientTimeout(total=httptimeout)
+    url = url.replace('//www.bike-components.de/', '//www.bike-components.com/')
     try:
         async with ClientSession(headers=headers, timeout=timeout) as session:
             async with session.get(url) as response:
@@ -382,50 +451,86 @@ async def parseBC(url, httptimeout):
         def findVariants(tag):
             return tag.name == 'script' and tag.get('type') == 'application/ld+json'
 
+        def nodeTypes(node):
+            types = node.get('@type')
+            return types if isinstance(types, list) else [types]
+
+        def findNode(nodes, name):
+            return next((n for n in nodes if name in nodeTypes(n)), None)
+
+        def getOffer(node):
+            offers = node.get('offers')
+            if isinstance(offers, list):
+                offers = offers[0] if offers else {}
+            return offers or {}
+
+        def getName(node):
+            brand = node.get('brand')
+            brand = brand.get('name') if isinstance(brand, dict) else brand
+            name = node.get('name') or ''
+            if brand and not name.lower().startswith(brand.lower()):
+                name = f'{brand} {name}'
+            return name.strip()
+
         soup = BeautifulSoup(content, 'lxml')
-        res = soup.find_all(findVariants)
-        jsdata = {}
+        nodes = []
+        for x in soup.find_all(findVariants):
+            try:
+                jsdata = json.loads(x.get_text())
+            except json.JSONDecodeError:
+                continue
+            stack = [jsdata]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, list):
+                    stack.extend(item)
+                elif isinstance(item, dict):
+                    if item.get('@graph'):
+                        stack.extend(item['@graph'])
+                        continue
+                    nodes.append(item)
+
+        sizes = bcSizeLabels(content)
+
+        group = findNode(nodes, 'ProductGroup')
+        product = findNode(nodes, 'Product')
+
+        if group:
+            prodid = str(group.get('productGroupID') or '')
+            name = getName(group)
+            skus = group.get('hasVariant') or []
+        elif product:
+            prodid = str(product.get('sku') or '')
+            name = getName(product)
+            skus = [product]
+        else:
+            return {'status': STATUS_PARSINGERROR, 'variants': None}
+
         variants = {}
-        for x in res:
-            jsdata = json.loads(x.text)
-            if jsdata.get('@type') in ['Product', 'ProductGroup']:
-                break
+        for sku in skus:
+            offer = getOffer(sku)
+            if not offer.get('price'):
+                continue
 
-        if jsdata['@type'] == 'Product':
-            skus = jsdata['offers']
-            for sku in skus:
-                skuid = sku['sku'].replace(str(jsdata['sku']), '').replace('-', '')
-                variants[skuid] = {}
-                variants[skuid]['variant'] = sku['name'].replace('\/', '/')
-                variants[skuid]['prodid'] = str(jsdata['sku'])
-                psdict = {p['priceType']: p for p in sku['priceSpecification']}
-                ps = psdict.get('https://schema.org/SalePrice') or psdict.get('https://schema.org/ListPrice')
-                variants[skuid]['price'] = int(ps['price'])
-                if 'True' in ps['valueAddedTaxIncluded']:
-                    variants[skuid]['price'] = int(ps['price']*0.84)
-                variants[skuid]['currency'] = ps['priceCurrency']
-                variants[skuid]['store'] = 'BC'
-                variants[skuid]['url'] = url
-                variants[skuid]['name'] = (jsdata['brand']['name'] + ' ' + jsdata['name'].replace('\/', '/'))
-                variants[skuid]['instock'] = 'InStock' in sku['availability']
+            sku_id = str(sku.get('sku') or prodid)
+            skuid = sku_id.replace(prodid, '').replace('-', '') or prodid or '0'
+            variant = sku.get('name') or ''
+            size = sizes.get(sku_id)
+            if size and not variant.lower().endswith(size.lower()):
+                variant = f'{variant}, {size}'
 
-        if jsdata['@type'] == 'ProductGroup':
-            skus = jsdata['hasVariant']
-            for sku in skus:
-                skuid = sku['sku'].replace(str(jsdata['productGroupID']), '').replace('-', '')
-                variants[skuid] = {}
-                variants[skuid]['variant'] = sku['name'].replace('\/', '/')
-                variants[skuid]['prodid'] = str(jsdata['productGroupID'])
-                psdict = {p['priceType']: p for p in sku['offers']['priceSpecification']}
-                ps = psdict.get('https://schema.org/SalePrice') or psdict.get('https://schema.org/ListPrice')
-                variants[skuid]['price'] = int(ps['price'])
-                if 'True' in ps['valueAddedTaxIncluded']:
-                    variants[skuid]['price'] = int(ps['price']*0.84)
-                variants[skuid]['currency'] = ps['priceCurrency']
-                variants[skuid]['store'] = 'BC'
-                variants[skuid]['url'] = url
-                variants[skuid]['name'] = (jsdata['brand']['name'] + ' ' + jsdata['name'].replace('\/', '/'))
-                variants[skuid]['instock'] = 'InStock' in sku['offers']['availability']
+            variants[skuid] = {}
+            variants[skuid]['variant'] = variant
+            variants[skuid]['prodid'] = prodid
+            variants[skuid]['price'] = int(float(offer['price'])*0.84)
+            variants[skuid]['currency'] = offer.get('priceCurrency') or 'EUR'
+            variants[skuid]['store'] = 'BC'
+            variants[skuid]['url'] = url
+            variants[skuid]['name'] = name
+            variants[skuid]['instock'] = 'InStock' in str(offer.get('availability') or '')
+
+        if not variants:
+            return {'status': STATUS_PARSINGERROR, 'variants': None}
 
         return {'status': STATUS_OK, 'variants': variants}
     except TimeoutError:
